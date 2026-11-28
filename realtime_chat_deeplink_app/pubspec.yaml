@@ -1,0 +1,33 @@
+name: realtime_chat_deeplink_app
+description: "Aplicacion 06 — Mensajeria instantanea en tiempo real con WebSockets y Deep Linking."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.13.7
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  cupertino_icons: ^1.0.8
+  flutter_bloc: ^9.1.2
+  go_router: ^18.1.4
+  equatable: ^3.0.0
+  supabase_flutter: ^2.18.3
+  web_socket_channel: ^3.0.3
+  app_links: ^7.2.2
+  dio: ^5.11.1
+  image_picker: ^1.2.4
+  shared_preferences: ^2.5.6
+  share_plus: ^13.3.1
+  path: ^1.9.1
+  uuid: ^4.6.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
