@@ -1,0 +1,7 @@
+Grupo creado por Usuario Poco (admin): 14fc6ffb-650a-48ae-be7c-e7e59fbff424
+Peer solicitó ingreso: status=pending_approval; solicitud repetida=pending_approval; acceso antes de aprobar=403
+Intento de aprobación por usuario sin permisos (outsider): 403
+Aprobación por admin (Usuario Poco): 200; acceso posterior de peer al grupo=200
+Rechazo de outsider por admin: status=rejected; acceso posterior bloqueado=403
+Invitación inexistente: 404; invitación revocada: 410
+Grupo para prueba Deep Link Invite tras login creado: 9aaf1c06-c725-47a1-b10b-b8d87f2b0fe0

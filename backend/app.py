@@ -6,10 +6,12 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 ALLOWED_MIME_PREFIXES = (
@@ -36,6 +38,62 @@ ALLOWED_MIME_PREFIXES = (
 )
 MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024  # 5 MB
 HEARTBEAT_TTL_SECONDS = 65
+MIN_AUTH_SECRET_LENGTH = 32
+_KNOWN_WEAK_SECRETS = frozenset(
+    {
+        "local-dev-only-secret-change-in-prod",
+        "changeme",
+        "secret",
+        "dev-secret",
+        "default",
+        "test-secret",
+    }
+)
+_DEFAULT_DEV_ORIGINS = (
+    "http://localhost",
+    "http://127.0.0.1",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+    "http://10.0.2.2",
+)
+
+
+def validate_auth_secret(raw_secret: str | None) -> str:
+    secret = (raw_secret or "").strip()
+    if len(secret) < MIN_AUTH_SECRET_LENGTH:
+        raise RuntimeError(
+            "CHAT_AUTH_SECRET no configurado o demasiado corto: "
+            f"se requieren al menos {MIN_AUTH_SECRET_LENGTH} caracteres."
+        )
+    if secret.lower() in _KNOWN_WEAK_SECRETS or len(set(secret)) < 8:
+        raise RuntimeError(
+            "CHAT_AUTH_SECRET inválido o con entropía insuficiente."
+        )
+    return secret
+
+
+def resolve_cors_origins(
+    raw_origins: str | None,
+    *,
+    app_env: str,
+) -> list[str]:
+    env_norm = app_env.strip().lower()
+    parsed = [
+        item.strip()
+        for item in (raw_origins or "").split(",")
+        if item.strip()
+    ]
+    if any(origin == "*" for origin in parsed):
+        raise RuntimeError(
+            "CHAT_ALLOWED_ORIGINS no debe incluir el comodín '*'."
+        )
+    if env_norm == "production":
+        if not parsed:
+            raise RuntimeError(
+                "CHAT_ALLOWED_ORIGINS es obligatorio en producción."
+            )
+        return parsed
+    return parsed or list(_DEFAULT_DEV_ORIGINS)
 
 
 def utc_now_iso() -> str:
@@ -212,6 +270,8 @@ def create_app(
     media_dir: str | Path | None = None,
     auth_secret: str | None = None,
     heartbeat_ttl_seconds: float = HEARTBEAT_TTL_SECONDS,
+    allowed_origins: list[str] | None = None,
+    app_env: str | None = None,
 ) -> FastAPI:
     base_dir = Path(__file__).resolve().parent
     resolved_db = Path(
@@ -221,8 +281,16 @@ def create_app(
         media_dir or os.environ.get("CHAT_MEDIA_DIR", str(base_dir / "media"))
     )
     resolved_media.mkdir(parents=True, exist_ok=True)
-    secret = auth_secret or os.environ.get(
-        "CHAT_AUTH_SECRET", "local-dev-only-secret-change-in-prod"
+    resolved_env = (app_env or os.environ.get("APP_ENV", "development")).strip()
+    secret = validate_auth_secret(
+        auth_secret if auth_secret is not None else os.environ.get("CHAT_AUTH_SECRET")
+    )
+    cors_origins = (
+        resolve_cors_origins(",".join(allowed_origins), app_env=resolved_env)
+        if allowed_origins is not None
+        else resolve_cors_origins(
+            os.environ.get("CHAT_ALLOWED_ORIGINS"), app_env=resolved_env
+        )
     )
 
     manager = RealtimeConnectionManager(heartbeat_ttl_seconds=heartbeat_ttl_seconds)
@@ -326,20 +394,19 @@ def create_app(
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Accept"],
     )
 
     def extract_bearer_token(
         authorization: str | None = Header(default=None),
-        token: str | None = Query(default=None),
     ) -> str:
         if authorization and authorization.lower().startswith("bearer "):
-            return authorization[7:].strip()
-        if token:
-            return token.strip()
+            token = authorization[7:].strip()
+            if token:
+                return token
         raise HTTPException(status_code=401, detail="Autenticación requerida.")
 
     def get_current_user(raw_token: str = Depends(extract_bearer_token)) -> dict[str, Any]:
@@ -492,18 +559,30 @@ def create_app(
             "unread_count": compute_unread_count(conn, conv_row["id"], viewer_id),
         }
 
+    _SHA256_FINGERPRINT_RE = re.compile(r"^([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$")
+
+    def parse_android_sha256_fingerprints(raw: str) -> list[str]:
+        fingerprints: list[str] = []
+        for item in raw.split(","):
+            candidate = item.strip().upper()
+            if candidate and _SHA256_FINGERPRINT_RE.match(candidate):
+                if candidate not in fingerprints:
+                    fingerprints.append(candidate)
+        return fingerprints
+
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {"status": "ok", "timestamp": utc_now_iso()}
 
     @app.get("/.well-known/assetlinks.json")
-    def android_assetlinks() -> list[dict[str, Any]]:
-        package_name = os.environ.get(
-            "ANDROID_APP_PACKAGE", "com.example.realtime_chat_deeplink_app"
+    def android_assetlinks() -> JSONResponse:
+        package_name = (
+            os.environ.get("ANDROID_APP_PACKAGE", "com.edgar.realtimechat").strip()
+            or "com.edgar.realtimechat"
         )
         raw_prints = os.environ.get("ANDROID_SHA256_CERT_FINGERPRINTS", "")
-        fingerprints = [fp.strip() for fp in raw_prints.split(",") if fp.strip()]
-        return [
+        fingerprints = parse_android_sha256_fingerprints(raw_prints)
+        payload = [
             {
                 "relation": ["delegate_permission/common.handle_all_urls"],
                 "target": {
@@ -513,6 +592,7 @@ def create_app(
                 },
             }
         ]
+        return JSONResponse(content=payload, media_type="application/json")
 
     @app.get("/.well-known/apple-app-site-association")
     def ios_universal_links() -> dict[str, Any]:
@@ -1041,6 +1121,25 @@ def create_app(
                     "conversacion_id": conv_id,
                 }
             if int(inv["requiere_aprobacion"]) == 1:
+                existing_req = conn.execute(
+                    """
+                    SELECT * FROM join_requests
+                    WHERE conversacion_id = ? AND usuario_id = ?
+                    """,
+                    (conv_id, user["id"]),
+                ).fetchone()
+                if existing_req:
+                    req_status = existing_req["estado"]
+                    if req_status == "rejected":
+                        return {
+                            "status": "rejected",
+                            "conversacion_id": conv_id,
+                        }
+                    if req_status == "pending":
+                        return {
+                            "status": "pending_approval",
+                            "conversacion_id": conv_id,
+                        }
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO join_requests (conversacion_id, usuario_id, invite_id, estado, fecha_solicitud)
@@ -1075,6 +1174,196 @@ def create_app(
         return {
             "status": "joined",
             "conversacion_id": conv_id,
+        }
+
+    @app.get("/api/v1/conversations/{conversation_id}/join-requests")
+    def list_join_requests(
+        conversation_id: str,
+        estado: str = "pending",
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        with connect_db() as conn:
+            member = require_participant(conn, conversation_id, user["id"])
+            conv = conn.execute(
+                "SELECT * FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if conv["tipo"] != "grupal":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Solo los grupos gestionan solicitudes de incorporación.",
+                )
+            if member["rol"] != "admin":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Solo un administrador puede consultar solicitudes de incorporación.",
+                )
+            rows = conn.execute(
+                """
+                SELECT jr.conversacion_id, jr.usuario_id, jr.invite_id, jr.estado, jr.fecha_solicitud,
+                       u.nombre AS usuario_nombre, u.correo AS usuario_correo
+                FROM join_requests jr
+                JOIN users u ON u.id = jr.usuario_id
+                WHERE jr.conversacion_id = ? AND jr.estado = ?
+                ORDER BY jr.fecha_solicitud ASC, jr.rowid ASC
+                """,
+                (conversation_id, estado),
+            ).fetchall()
+        return {
+            "join_requests": [
+                {
+                    "conversacion_id": r["conversacion_id"],
+                    "usuario_id": r["usuario_id"],
+                    "usuario_nombre": r["usuario_nombre"],
+                    "usuario_correo": r["usuario_correo"],
+                    "invite_id": r["invite_id"],
+                    "estado": r["estado"],
+                    "fecha_solicitud": r["fecha_solicitud"],
+                }
+                for r in rows
+            ]
+        }
+
+    @app.post(
+        "/api/v1/conversations/{conversation_id}/join-requests/{target_user_id}/approve"
+    )
+    async def approve_join_request(
+        conversation_id: str,
+        target_user_id: str,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        per_user: dict[str, dict[str, Any]] = {}
+        with connect_db() as conn:
+            member = require_participant(conn, conversation_id, user["id"])
+            conv = conn.execute(
+                "SELECT * FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if conv["tipo"] != "grupal":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Solo los grupos gestionan solicitudes de incorporación.",
+                )
+            if member["rol"] != "admin":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Solo un administrador puede aprobar solicitudes de incorporación.",
+                )
+            req = conn.execute(
+                """
+                SELECT * FROM join_requests
+                WHERE conversacion_id = ? AND usuario_id = ?
+                """,
+                (conversation_id, target_user_id),
+            ).fetchone()
+            if not req:
+                raise HTTPException(
+                    status_code=404, detail="Solicitud de incorporación no encontrada."
+                )
+            if req["estado"] == "rejected":
+                raise HTTPException(
+                    status_code=409,
+                    detail="La solicitud ya fue rechazada previamente.",
+                )
+            already = conn.execute(
+                "SELECT 1 FROM participants WHERE conversacion_id = ? AND usuario_id = ?",
+                (conversation_id, target_user_id),
+            ).fetchone()
+            if req["estado"] == "approved" and already:
+                return {
+                    "status": "already_approved",
+                    "conversacion_id": conversation_id,
+                    "usuario_id": target_user_id,
+                    "conversation": serialize_conversation(conn, conv, user["id"]),
+                }
+
+            conn.execute(
+                """
+                UPDATE join_requests
+                SET estado = 'approved'
+                WHERE conversacion_id = ? AND usuario_id = ?
+                """,
+                (conversation_id, target_user_id),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO participants (id, conversacion_id, usuario_id, rol, fecha_ingreso)
+                VALUES (?, ?, ?, 'member', ?)
+                """,
+                (str(uuid.uuid4()), conversation_id, target_user_id, now),
+            )
+            members = get_participant_ids(conn, conversation_id)
+            per_user = {
+                uid: serialize_conversation(conn, conv, uid) for uid in members
+            }
+
+        for uid, view in per_user.items():
+            await manager.send_to_user(
+                uid, {"type": "conversation.update", "conversation": view}
+            )
+        return {
+            "status": "approved",
+            "conversacion_id": conversation_id,
+            "usuario_id": target_user_id,
+            "conversation": per_user[user["id"]],
+        }
+
+    @app.post(
+        "/api/v1/conversations/{conversation_id}/join-requests/{target_user_id}/reject"
+    )
+    def reject_join_request(
+        conversation_id: str,
+        target_user_id: str,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        with connect_db() as conn:
+            member = require_participant(conn, conversation_id, user["id"])
+            conv = conn.execute(
+                "SELECT * FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if conv["tipo"] != "grupal":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Solo los grupos gestionan solicitudes de incorporación.",
+                )
+            if member["rol"] != "admin":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Solo un administrador puede rechazar solicitudes de incorporación.",
+                )
+            req = conn.execute(
+                """
+                SELECT * FROM join_requests
+                WHERE conversacion_id = ? AND usuario_id = ?
+                """,
+                (conversation_id, target_user_id),
+            ).fetchone()
+            if not req:
+                raise HTTPException(
+                    status_code=404, detail="Solicitud de incorporación no encontrada."
+                )
+            if req["estado"] == "approved":
+                raise HTTPException(
+                    status_code=409,
+                    detail="La solicitud ya fue aprobada previamente.",
+                )
+            if req["estado"] == "rejected":
+                return {
+                    "status": "already_rejected",
+                    "conversacion_id": conversation_id,
+                    "usuario_id": target_user_id,
+                }
+            conn.execute(
+                """
+                UPDATE join_requests
+                SET estado = 'rejected'
+                WHERE conversacion_id = ? AND usuario_id = ?
+                """,
+                (conversation_id, target_user_id),
+            )
+        return {
+            "status": "rejected",
+            "conversacion_id": conversation_id,
+            "usuario_id": target_user_id,
         }
 
     async def process_ws_message_send(
@@ -1418,8 +1707,6 @@ def create_app(
         raw_token = ""
         if auth_header.lower().startswith("bearer "):
             raw_token = auth_header[7:].strip()
-        elif "token" in websocket.query_params:
-            raw_token = websocket.query_params["token"].strip()
 
         if not raw_token:
             await websocket.close(code=4401)
@@ -1529,17 +1816,20 @@ def create_app(
                                     SELECT * FROM messages
                                     WHERE conversacion_id = ?
                                       AND (fecha_creacion > ? OR fecha_actualizacion > ?)
-                                    ORDER BY fecha_creacion ASC
+                                    ORDER BY fecha_creacion ASC, rowid ASC
                                     """,
                                     (c["id"], since, since),
                                 ).fetchall()
                             else:
                                 rows = conn.execute(
                                     """
-                                    SELECT * FROM messages
-                                    WHERE conversacion_id = ?
-                                    ORDER BY fecha_creacion ASC
-                                    LIMIT 50
+                                    SELECT * FROM (
+                                        SELECT *, rowid AS _rid FROM messages
+                                        WHERE conversacion_id = ?
+                                        ORDER BY fecha_creacion DESC, rowid DESC
+                                        LIMIT 50
+                                    ) sub
+                                    ORDER BY fecha_creacion ASC, _rid ASC
                                     """,
                                     (c["id"],),
                                 ).fetchall()
@@ -1563,4 +1853,19 @@ def create_app(
     return app
 
 
-app = create_app()
+def _build_default_app() -> FastAPI:
+    if os.environ.get("CHAT_AUTH_SECRET"):
+        return create_app()
+
+    @asynccontextmanager
+    async def _fail_lifespan(_: FastAPI):
+        validate_auth_secret(os.environ.get("CHAT_AUTH_SECRET"))
+        yield
+
+    return FastAPI(
+        title="App 06 — Configuración de seguridad pendiente",
+        lifespan=_fail_lifespan,
+    )
+
+
+app = _build_default_app()

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:uuid/uuid.dart';
@@ -105,8 +106,46 @@ class ChatWorkspaceCubit extends Cubit<ChatWorkspaceState> {
   final ChatApiClient _api;
   late final ChatRealtimeSocket _socket;
   final Map<String, Timer> _typingTimers = {};
+  final Map<String, Uint8List> _attachmentCache = {};
 
   ChatApiClient get api => _api;
+
+  Future<Uint8List> loadAuthenticatedImage(String attachmentUrl) async {
+    final cached = _attachmentCache[attachmentUrl];
+    if (cached != null) return cached;
+    try {
+      final bytes = await _api.downloadAuthenticatedBytes(attachmentUrl);
+      if (_attachmentCache.length >= 50) {
+        _attachmentCache.remove(_attachmentCache.keys.first);
+      }
+      _attachmentCache[attachmentUrl] = bytes;
+      return bytes;
+    } on ChatSessionExpiredException catch (e) {
+      await _handleAuthRejection(message: e.message);
+      rethrow;
+    }
+  }
+
+  Future<File> downloadAndSaveAttachment({
+    required String attachmentUrl,
+    required String fileName,
+  }) async {
+    try {
+      final bytes = await loadAuthenticatedImage(attachmentUrl);
+      final safeBase = fileName
+          .replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_')
+          .replaceAll(RegExp(r'^_+'), '');
+      final resolvedName = safeBase.isEmpty ? 'adjunto.bin' : safeBase;
+      final target = File(
+        '${Directory.systemTemp.path}${Platform.pathSeparator}$resolvedName',
+      );
+      await target.writeAsBytes(bytes, flush: true);
+      return target;
+    } on ChatSessionExpiredException catch (e) {
+      await _handleAuthRejection(message: e.message);
+      rethrow;
+    }
+  }
 
   Future<void> initialize({PendingAppLink? initialLink}) async {
     final outbox = _store.loadOutbox();
@@ -232,6 +271,7 @@ class ChatWorkspaceCubit extends Cubit<ChatWorkspaceState> {
   }) async {
     if (isClosed) return;
     _cancelTypingTimers();
+    _attachmentCache.clear();
     await _socket.disconnect();
     await _store.clearSession();
     _api.accessToken = null;
@@ -248,6 +288,7 @@ class ChatWorkspaceCubit extends Cubit<ChatWorkspaceState> {
 
   Future<void> logout() async {
     _cancelTypingTimers();
+    _attachmentCache.clear();
     await _socket.disconnect();
     await _store.clearSession();
     _api.accessToken = null;
@@ -268,6 +309,22 @@ class ChatWorkspaceCubit extends Cubit<ChatWorkspaceState> {
     await _socket.connect(wsUrl: wsUrl, token: token);
   }
 
+  void handleAppBackgrounded() {
+    _socket.pauseForBackground();
+  }
+
+  Future<void> handleAppResumed() async {
+    if (isClosed || !state.isAuthenticated) return;
+    if (!_socket.isConnected) {
+      await _socket.resumeFromBackground();
+      if (!_socket.isConnected && state.isAuthenticated) {
+        await connectRealtime();
+      }
+      return;
+    }
+    await refreshOverview();
+  }
+
   Future<void> refreshOverview() async {
     if (!state.isAuthenticated) return;
     try {
@@ -275,6 +332,7 @@ class ChatWorkspaceCubit extends Cubit<ChatWorkspaceState> {
         _api.listUsers(),
         _api.listConversations(),
       ]);
+      if (isClosed) return;
       emit(
         state.copyWith(
           users: results[0] as List<ChatUser>,
@@ -285,6 +343,7 @@ class ChatWorkspaceCubit extends Cubit<ChatWorkspaceState> {
     } on ChatSessionExpiredException catch (e) {
       await _handleAuthRejection(message: e.message);
     } catch (e) {
+      if (isClosed) return;
       emit(state.copyWith(errorMessage: e.toString()));
     }
   }
@@ -357,24 +416,29 @@ class ChatWorkspaceCubit extends Cubit<ChatWorkspaceState> {
   }) async {
     final user = state.currentUser;
     if (user == null) return;
-    final uploaded = await _api.uploadAttachment(
-      conversationId: conversationId,
-      file: file,
-    );
-    final isImg = uploaded.mimeType.startsWith('image/');
-    final pendingMessage = ChatMessage(
-      clientId: const Uuid().v4(),
-      conversationId: conversationId,
-      senderId: user.id,
-      senderName: user.name,
-      content: caption.trim().isNotEmpty ? caption.trim() : uploaded.name,
-      messageType: isImg ? 'imagen' : 'archivo',
-      attachmentUrl: uploaded.url,
-      attachmentName: uploaded.name,
-      createdAtUtc: DateTime.now().toUtc(),
-      status: MessageStatus.sending,
-    );
-    await _enqueueAndDispatch(pendingMessage);
+    try {
+      final uploaded = await _api.uploadAttachment(
+        conversationId: conversationId,
+        file: file,
+      );
+      final isImg = uploaded.mimeType.startsWith('image/');
+      final pendingMessage = ChatMessage(
+        clientId: const Uuid().v4(),
+        conversationId: conversationId,
+        senderId: user.id,
+        senderName: user.name,
+        content: caption.trim().isNotEmpty ? caption.trim() : uploaded.name,
+        messageType: isImg ? 'imagen' : 'archivo',
+        attachmentUrl: uploaded.url,
+        attachmentName: uploaded.name,
+        createdAtUtc: DateTime.now().toUtc(),
+        status: MessageStatus.sending,
+      );
+      await _enqueueAndDispatch(pendingMessage);
+    } on ChatSessionExpiredException catch (e) {
+      await _handleAuthRejection(message: e.message);
+      rethrow;
+    }
   }
 
   Future<void> _enqueueAndDispatch(ChatMessage message) async {

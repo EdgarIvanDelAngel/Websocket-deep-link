@@ -1,4 +1,4 @@
-package com.example.realtime_chat_deeplink_app
+package com.edgar.realtimechat
 
 import io.flutter.embedding.android.FlutterActivity
 

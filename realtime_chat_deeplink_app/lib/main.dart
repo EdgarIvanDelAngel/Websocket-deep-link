@@ -2,11 +2,14 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:app_links/app_links.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 
 import 'chat_bloc.dart';
@@ -87,7 +90,8 @@ bool _isSafeNextRoute(String? route) {
   return route.startsWith('/chat/') || route.startsWith('/invite/');
 }
 
-class _RealtimeChatAppState extends State<RealtimeChatApp> {
+class _RealtimeChatAppState extends State<RealtimeChatApp>
+    with WidgetsBindingObserver {
   StreamSubscription<Uri>? _linkSub;
   late final _CubitRouterRefresh _routerRefresh = _CubitRouterRefresh(
     widget.cubit,
@@ -161,7 +165,19 @@ class _RealtimeChatAppState extends State<RealtimeChatApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _linkSub = widget.appLinks.uriLinkStream.listen(_handleIncomingUri);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      widget.cubit.handleAppBackgrounded();
+    } else if (state == AppLifecycleState.resumed) {
+      unawaited(widget.cubit.handleAppResumed());
+    }
   }
 
   void _handleIncomingUri(Uri uri) {
@@ -180,13 +196,21 @@ class _RealtimeChatAppState extends State<RealtimeChatApp> {
     if (!widget.cubit.state.isAuthenticated) {
       widget.cubit.setPendingLink(parsed);
       _router.go('/login?next=${Uri.encodeComponent(parsed.routePath)}');
-    } else {
-      _router.push(parsed.routePath);
+      return;
     }
+
+    final currentPath = _router.routerDelegate.currentConfiguration.uri.path;
+    if (currentPath == parsed.routePath) return;
+
+    while (_router.canPop()) {
+      _router.pop();
+    }
+    _router.push(parsed.routePath);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _linkSub?.cancel();
     _routerRefresh.dispose();
     _router.dispose();
@@ -239,8 +263,22 @@ class _LoginRegisterPageState extends State<LoginRegisterPage> {
     super.dispose();
   }
 
+  String? _localConfigError;
+
   Future<void> _submit() async {
     final cubit = context.read<ChatWorkspaceCubit>();
+    final configError = validateRuntimeEndpoints(
+      apiBaseUrl: _apiCtrl.text,
+      deepLinkBaseUrl: cubit.state.deepLinkBaseUrl,
+      isRelease: kReleaseMode,
+    );
+    if (configError != null) {
+      setState(() => _localConfigError = configError);
+      return;
+    }
+    if (_localConfigError != null) {
+      setState(() => _localConfigError = null);
+    }
     await cubit.updateServerConfig(
       apiBaseUrl: _apiCtrl.text,
       deepLinkBaseUrl: cubit.state.deepLinkBaseUrl,
@@ -272,6 +310,13 @@ class _LoginRegisterPageState extends State<LoginRegisterPage> {
       body: BlocBuilder<ChatWorkspaceCubit, ChatWorkspaceState>(
         builder: (context, state) {
           final pendingRoute = widget.nextRoute ?? state.pendingLink?.routePath;
+          final runtimeConfigWarning = validateRuntimeEndpoints(
+            apiBaseUrl: _apiCtrl.text,
+            deepLinkBaseUrl: state.deepLinkBaseUrl,
+            isRelease: kReleaseMode,
+          );
+          final displayedConfigError =
+              _localConfigError ?? runtimeConfigWarning;
           return Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 440),
@@ -341,6 +386,24 @@ class _LoginRegisterPageState extends State<LoginRegisterPage> {
                       state.errorMessage!,
                       style: TextStyle(
                         color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  ],
+                  if (displayedConfigError != null) ...[
+                    const SizedBox(height: 12),
+                    Card(
+                      color: Theme.of(context).colorScheme.errorContainer,
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Text(
+                          displayedConfigError,
+                          style: TextStyle(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onErrorContainer,
+                            fontSize: 12,
+                          ),
+                        ),
                       ),
                     ),
                   ],
@@ -952,21 +1015,176 @@ class _ChatRoomPageState extends State<ChatRoomPage> {
     await cubit.sendTextMessage(widget.conversationId, text);
   }
 
-  Future<void> _pickAndSendImage() async {
+  Future<void> _showAttachmentOptions() async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Imagen de galería'),
+              onTap: () => Navigator.pop(ctx, 'gallery'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_camera_outlined),
+              title: const Text('Tomar fotografía'),
+              onTap: () => Navigator.pop(ctx, 'camera'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.insert_drive_file_outlined),
+              title: const Text('Documento o archivo (PDF, TXT, ZIP, imagen)'),
+              onTap: () => Navigator.pop(ctx, 'file'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+    if (choice == 'gallery') {
+      await _pickImageFromSource(ImageSource.gallery);
+    } else if (choice == 'camera') {
+      await _pickImageFromSource(ImageSource.camera);
+    } else if (choice == 'file') {
+      await _pickDocumentFile();
+    }
+  }
+
+  Future<void> _pickImageFromSource(ImageSource source) async {
     try {
-      final picked = await _picker.pickImage(
-        source: ImageSource.gallery,
-        imageQuality: 80,
-      );
+      final picked = await _picker.pickImage(source: source, imageQuality: 80);
       if (picked == null || !mounted) return;
+      await _confirmAndSendAttachment(File(picked.path));
+    } on PlatformException catch (e) {
+      _showAttachmentPermissionOrError(e);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo seleccionar la imagen: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _pickDocumentFile() async {
+    try {
+      final files = await FilePicker.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: kAllowedAttachmentExtensions.toList(),
+      );
+      if (files.isEmpty || !mounted) return;
+      final pickedPath = files.first.path;
+      if (pickedPath == null || pickedPath.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('No se pudo obtener la ruta local del archivo.'),
+          ),
+        );
+        return;
+      }
+      await _confirmAndSendAttachment(File(pickedPath));
+    } on PlatformException catch (e) {
+      _showAttachmentPermissionOrError(e);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo seleccionar el archivo: $e')),
+        );
+      }
+    }
+  }
+
+  void _showAttachmentPermissionOrError(PlatformException e) {
+    if (!mounted) return;
+    final code = e.code.toLowerCase();
+    final msg = (code.contains('denied') || code.contains('permission'))
+        ? 'Permiso denegado para acceder a cámara o archivos.'
+        : 'No se pudo acceder al selector (${e.message ?? e.code}).';
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _confirmAndSendAttachment(File file) async {
+    if (!await file.exists()) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('El archivo seleccionado no existe.')),
+        );
+      }
+      return;
+    }
+    final sizeBytes = await file.length();
+    final name = p.basename(file.path);
+    final validation = validateAttachmentCandidate(
+      fileName: name,
+      sizeBytes: sizeBytes,
+    );
+    if (!validation.isValid) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(validation.errorMessage ?? 'Archivo inválido.'),
+          ),
+        );
+      }
+      return;
+    }
+    if (!mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Enviar archivo'),
+        content: Text(
+          'Nombre: $name\n'
+          'Tipo: ${validation.mimeType}\n'
+          'Tamaño: ${formatReadableFileSize(sizeBytes)}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Enviar'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
       await context.read<ChatWorkspaceCubit>().sendAttachmentMessage(
         widget.conversationId,
-        File(picked.path),
+        file,
       );
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('No se pudo adjuntar archivo: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _openDocumentAttachment(ChatMessage msg) async {
+    if (msg.attachmentUrl == null) return;
+    try {
+      final saved = await context
+          .read<ChatWorkspaceCubit>()
+          .downloadAndSaveAttachment(
+            attachmentUrl: msg.attachmentUrl!,
+            fileName: msg.attachmentName ?? 'adjunto',
+          );
+      await SharePlus.instance.share(
+        ShareParams(
+          files: [XFile(saved.path)],
+          text: msg.attachmentName ?? 'Archivo adjunto',
+        ),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo descargar el adjunto: $e')),
         );
       }
     }
@@ -993,107 +1211,220 @@ class _ChatRoomPageState extends State<ChatRoomPage> {
     final nonMembers = cubit.state.users
         .where((u) => !conv.participants.any((p) => p.id == u.id))
         .toList();
+    var joinRequests = <Map<String, dynamic>>[];
+    if (isAdmin) {
+      try {
+        joinRequests = await cubit.api.listJoinRequests(conv.id);
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    var requiresApproval = false;
 
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (sheetCtx) => Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              'Integrantes de ${conv.name}',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 8),
-            ...conv.participants.map(
-              (p) => ListTile(
-                dense: true,
-                leading: Icon(
-                  Icons.circle,
-                  size: 10,
-                  color: p.online ? Colors.green : Colors.grey,
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (sheetCtx, setSheetState) => Padding(
+          padding: const EdgeInsets.all(20),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Integrantes de ${conv.name}',
+                  style: Theme.of(context).textTheme.titleMedium,
                 ),
-                title: Text('${p.name} (${p.role})'),
-                subtitle: Text(p.email),
-              ),
-            ),
-            if (isAdmin && nonMembers.isNotEmpty) ...[
-              const Divider(),
-              const Text('Agregar participante (Admin):'),
-              ...nonMembers.map(
-                (u) => ListTile(
-                  dense: true,
-                  title: Text(u.name),
-                  trailing: TextButton(
+                const SizedBox(height: 8),
+                ...conv.participants.map(
+                  (p) => ListTile(
+                    dense: true,
+                    leading: Icon(
+                      Icons.circle,
+                      size: 10,
+                      color: p.online ? Colors.green : Colors.grey,
+                    ),
+                    title: Text('${p.name} (${p.role})'),
+                    subtitle: Text(p.email),
+                  ),
+                ),
+                if (isAdmin && joinRequests.isNotEmpty) ...[
+                  const Divider(),
+                  const Text('Solicitudes pendientes (Admin):'),
+                  ...joinRequests.map((req) {
+                    final targetUid = req['usuario_id'] as String? ?? '';
+                    final targetName =
+                        req['usuario_nombre'] as String? ?? 'Usuario';
+                    final targetEmail = req['usuario_correo'] as String? ?? '';
+                    return ListTile(
+                      dense: true,
+                      title: Text(targetName),
+                      subtitle: Text(targetEmail),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: 'Aprobar',
+                            icon: const Icon(
+                              Icons.check_circle_outline,
+                              color: Colors.green,
+                            ),
+                            onPressed: () async {
+                              try {
+                                final res = await cubit.api.approveJoinRequest(
+                                  conversationId: conv.id,
+                                  userId: targetUid,
+                                );
+                                await cubit.refreshOverview();
+                                setSheetState(() {
+                                  joinRequests = joinRequests
+                                      .where(
+                                        (r) => r['usuario_id'] != targetUid,
+                                      )
+                                      .toList();
+                                });
+                                final rawConv = res['conversation'];
+                                if (mounted && rawConv is Map) {
+                                  setState(
+                                    () => _conversation =
+                                        ChatConversation.fromJson(
+                                          rawConv.map(
+                                            (k, v) => MapEntry(k.toString(), v),
+                                          ),
+                                        ),
+                                  );
+                                }
+                              } catch (e) {
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text('Error al aprobar: $e'),
+                                    ),
+                                  );
+                                }
+                              }
+                            },
+                          ),
+                          IconButton(
+                            tooltip: 'Rechazar',
+                            icon: const Icon(
+                              Icons.cancel_outlined,
+                              color: Colors.redAccent,
+                            ),
+                            onPressed: () async {
+                              try {
+                                await cubit.api.rejectJoinRequest(
+                                  conversationId: conv.id,
+                                  userId: targetUid,
+                                );
+                                setSheetState(() {
+                                  joinRequests = joinRequests
+                                      .where(
+                                        (r) => r['usuario_id'] != targetUid,
+                                      )
+                                      .toList();
+                                });
+                              } catch (e) {
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text('Error al rechazar: $e'),
+                                    ),
+                                  );
+                                }
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                ],
+                if (isAdmin && nonMembers.isNotEmpty) ...[
+                  const Divider(),
+                  const Text('Agregar participante (Admin):'),
+                  ...nonMembers.map(
+                    (u) => ListTile(
+                      dense: true,
+                      title: Text(u.name),
+                      trailing: TextButton(
+                        onPressed: () async {
+                          Navigator.pop(sheetCtx);
+                          try {
+                            final updated = await cubit.api.addParticipant(
+                              conversationId: conv.id,
+                              userId: u.id,
+                            );
+                            if (mounted) {
+                              setState(() => _conversation = updated);
+                            }
+                          } catch (e) {
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('Error al agregar: $e')),
+                              );
+                            }
+                          }
+                        },
+                        child: const Text('Agregar'),
+                      ),
+                    ),
+                  ),
+                ],
+                if (isAdmin) ...[
+                  const Divider(),
+                  SwitchListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Requiere aprobación de administrador'),
+                    value: requiresApproval,
+                    onChanged: (v) => setSheetState(() => requiresApproval = v),
+                  ),
+                  FilledButton.tonalIcon(
                     onPressed: () async {
                       Navigator.pop(sheetCtx);
                       try {
-                        final updated = await cubit.api.addParticipant(
+                        final inv = await cubit.api.createGroupInvite(
                           conversationId: conv.id,
-                          userId: u.id,
+                          requiresApproval: requiresApproval,
                         );
+                        final token = inv['token'] as String;
+                        final url =
+                            '${cubit.state.deepLinkBaseUrl}/invite/$token';
+                        await Clipboard.setData(ClipboardData(text: url));
                         if (mounted) {
-                          setState(() => _conversation = updated);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('Invitación copiada: $url'),
+                              action: SnackBarAction(
+                                label: 'Compartir',
+                                onPressed: () => SharePlus.instance.share(
+                                  ShareParams(
+                                    text:
+                                        'Únete al grupo ${conv.name}:\n$url\nrealtimechat://app/invite/$token',
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
                         }
                       } catch (e) {
                         if (mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('Error al agregar: $e')),
+                            SnackBar(
+                              content: Text('Error al generar invitación: $e'),
+                            ),
                           );
                         }
                       }
                     },
-                    child: const Text('Agregar'),
+                    icon: const Icon(Icons.person_add_alt_1),
+                    label: const Text('Generar enlace de invitación de grupo'),
                   ),
-                ),
-              ),
-            ],
-            if (isAdmin) ...[
-              const Divider(),
-              FilledButton.tonalIcon(
-                onPressed: () async {
-                  Navigator.pop(sheetCtx);
-                  try {
-                    final inv = await cubit.api.createGroupInvite(
-                      conversationId: conv.id,
-                    );
-                    final token = inv['token'] as String;
-                    final url = '${cubit.state.deepLinkBaseUrl}/invite/$token';
-                    await Clipboard.setData(ClipboardData(text: url));
-                    if (mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text('Invitación copiada: $url'),
-                          action: SnackBarAction(
-                            label: 'Compartir',
-                            onPressed: () => SharePlus.instance.share(
-                              ShareParams(
-                                text:
-                                    'Únete al grupo ${conv.name}:\n$url\nrealtimechat://app/invite/$token',
-                              ),
-                            ),
-                          ),
-                        ),
-                      );
-                    }
-                  } catch (e) {
-                    if (mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text('Error al generar invitación: $e'),
-                        ),
-                      );
-                    }
-                  }
-                },
-                icon: const Icon(Icons.person_add_alt_1),
-                label: const Text('Generar enlace de invitación de grupo'),
-              ),
-            ],
-          ],
+                ],
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -1343,37 +1674,34 @@ class _ChatRoomPageState extends State<ChatRoomPage> {
                                         msg.messageType == 'imagen') ...[
                                       ClipRRect(
                                         borderRadius: BorderRadius.circular(8),
-                                        child: Image.network(
-                                          cubit.api.resolveAuthenticatedFileUrl(
-                                            msg.attachmentUrl!,
-                                          ),
-                                          height: 150,
-                                          fit: BoxFit.cover,
-                                          errorBuilder: (_, _, _) => const Icon(
-                                            Icons.broken_image_outlined,
-                                          ),
+                                        child: _AuthenticatedAttachmentImage(
+                                          attachmentUrl: msg.attachmentUrl!,
                                         ),
                                       ),
                                       const SizedBox(height: 6),
                                     ] else if (!msg.deleted &&
                                         msg.attachmentUrl != null) ...[
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          const Icon(
-                                            Icons.attach_file,
-                                            size: 16,
-                                          ),
-                                          Flexible(
-                                            child: Text(
-                                              msg.attachmentName ?? 'Adjunto',
-                                              style: const TextStyle(
-                                                decoration:
-                                                    TextDecoration.underline,
+                                      InkWell(
+                                        onTap: () =>
+                                            _openDocumentAttachment(msg),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            const Icon(
+                                              Icons.attach_file,
+                                              size: 16,
+                                            ),
+                                            Flexible(
+                                              child: Text(
+                                                msg.attachmentName ?? 'Adjunto',
+                                                style: const TextStyle(
+                                                  decoration:
+                                                      TextDecoration.underline,
+                                                ),
                                               ),
                                             ),
-                                          ),
-                                        ],
+                                          ],
+                                        ),
                                       ),
                                       const SizedBox(height: 4),
                                     ],
@@ -1414,9 +1742,9 @@ class _ChatRoomPageState extends State<ChatRoomPage> {
                   child: Row(
                     children: [
                       IconButton(
-                        onPressed: _pickAndSendImage,
+                        onPressed: _showAttachmentOptions,
                         icon: const Icon(Icons.attach_file),
-                        tooltip: 'Adjuntar imagen / archivo por HTTP',
+                        tooltip: 'Adjuntar imagen o archivo',
                       ),
                       Expanded(
                         child: TextField(
@@ -1457,6 +1785,7 @@ class InviteAcceptPage extends StatefulWidget {
 
 class _InviteAcceptPageState extends State<InviteAcceptPage> {
   bool _processing = true;
+  String _inviteStatus = '';
   String? _statusText;
   String? _joinedConversationId;
   bool _failed = false;
@@ -1477,11 +1806,13 @@ class _InviteAcceptPageState extends State<InviteAcceptPage> {
       if (!mounted) return;
       setState(() {
         _processing = false;
+        _inviteStatus = status;
         _joinedConversationId = convId;
         _statusText = switch (status) {
           'joined' => 'Te uniste exitosamente al grupo.',
           'already_member' => 'Ya eres integrante de este grupo.',
-          'pending_approval' => 'Solicitud enviada: requiere aprobación de un administrador del grupo.',
+          'pending_approval' => 'Solicitud pendiente de aprobación por un administrador del grupo. Podrás entrar al chat cuando sea aprobada.',
+          'rejected' => 'Tu solicitud para unirte a este grupo fue rechazada por un administrador.',
           _ => 'Invitación procesada ($status).',
         };
       });
@@ -1495,8 +1826,25 @@ class _InviteAcceptPageState extends State<InviteAcceptPage> {
     }
   }
 
+  bool get _canOpenChat =>
+      !_failed &&
+      _joinedConversationId != null &&
+      (_inviteStatus == 'joined' || _inviteStatus == 'already_member');
+
   @override
   Widget build(BuildContext context) {
+    final (
+      IconData statusIcon,
+      Color statusColor,
+    ) = _failed || _inviteStatus == 'rejected'
+        ? (
+            _inviteStatus == 'rejected' ? Icons.block : Icons.cancel_outlined,
+            Colors.redAccent,
+          )
+        : _inviteStatus == 'pending_approval'
+        ? (Icons.hourglass_top_rounded, Colors.orange)
+        : (Icons.check_circle_outline, Colors.green);
+
     return Scaffold(
       appBar: AppBar(title: const Text('Invitación de grupo')),
       body: Center(
@@ -1507,17 +1855,11 @@ class _InviteAcceptPageState extends State<InviteAcceptPage> {
               : Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(
-                      _failed
-                          ? Icons.cancel_outlined
-                          : Icons.check_circle_outline,
-                      size: 56,
-                      color: _failed ? Colors.redAccent : Colors.green,
-                    ),
+                    Icon(statusIcon, size: 56, color: statusColor),
                     const SizedBox(height: 12),
                     Text(_statusText ?? '', textAlign: TextAlign.center),
                     const SizedBox(height: 16),
-                    if (!_failed && _joinedConversationId != null)
+                    if (_canOpenChat)
                       FilledButton(
                         onPressed: () => context.go(
                           '/chat/${Uri.encodeComponent(_joinedConversationId!)}',
@@ -1532,6 +1874,65 @@ class _InviteAcceptPageState extends State<InviteAcceptPage> {
                 ),
         ),
       ),
+    );
+  }
+}
+
+class _AuthenticatedAttachmentImage extends StatefulWidget {
+  const _AuthenticatedAttachmentImage({required this.attachmentUrl});
+
+  final String attachmentUrl;
+
+  @override
+  State<_AuthenticatedAttachmentImage> createState() =>
+      _AuthenticatedAttachmentImageState();
+}
+
+class _AuthenticatedAttachmentImageState
+    extends State<_AuthenticatedAttachmentImage> {
+  late Future<Uint8List> _bytesFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _bytesFuture = context.read<ChatWorkspaceCubit>().loadAuthenticatedImage(
+      widget.attachmentUrl,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _AuthenticatedAttachmentImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachmentUrl != widget.attachmentUrl) {
+      _bytesFuture = context.read<ChatWorkspaceCubit>().loadAuthenticatedImage(
+        widget.attachmentUrl,
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Uint8List>(
+      future: _bytesFuture,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const SizedBox(
+            width: 150,
+            height: 150,
+            child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+          );
+        }
+        final bytes = snapshot.data;
+        if (bytes == null || bytes.isEmpty) {
+          return const Icon(Icons.broken_image_outlined);
+        }
+        return Image.memory(
+          bytes,
+          height: 150,
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => const Icon(Icons.broken_image_outlined),
+        );
+      },
     );
   }
 }

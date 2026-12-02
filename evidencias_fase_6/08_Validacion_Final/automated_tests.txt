@@ -1,0 +1,19 @@
+# Validación automatizada — App 06 Fase 6
+Fecha: 2026-12-01
+
+1. Backend (`backend/.venv/Scripts/pytest.exe -v`):
+   - Resultado: 6 passed in 19.18s
+   - Casos:
+     - test_two_client_realtime_chat_presence_typing_receipts_edit_delete_and_idempotency: PASSED
+     - test_websocket_rejects_invalid_token_and_times_out_idle_client: PASSED
+     - test_group_invite_approval_workflow_and_permissions: PASSED
+     - test_sync_recover_returns_50_newest_in_chronological_order_and_incremental_since: PASSED
+     - test_security_secret_cors_and_no_query_token_auth: PASSED
+     - test_assetlinks_json_structure_package_and_sha256_validation: PASSED
+
+2. Flutter (`realtime_chat_deeplink_app`):
+   - flutter pub get -> Got dependencies!
+   - dart format lib test -> Formatted 5 files (0 changed) in 0.25 seconds.
+   - flutter analyze -> No issues found! (ran in 9.0s)
+   - LIVE_CHAT_API_URL=http://127.0.0.1:8006 flutter test --reporter expanded -> 00:05 +13: All tests passed!
+   - Incluye prueba en vivo real: `live 2-client Flutter <-> FastAPI WebSocket & Deep Link authorization E2E` contra servidor Uvicorn local en puerto 8006.

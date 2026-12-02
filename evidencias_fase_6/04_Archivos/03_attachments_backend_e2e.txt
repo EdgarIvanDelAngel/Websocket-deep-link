@@ -1,0 +1,5 @@
+Adjunto evidencia_f6.png (image/png, 70 B): subida=201, descarga_auth=200 (bytes_ok=True), sin_token=401, no_participante=403
+Adjunto documento_f6.pdf (application/pdf, 65 B): subida=201, descarga_auth=200 (bytes_ok=True), sin_token=401, no_participante=403
+Adjunto notas_f6.txt (text/plain, 36 B): subida=201, descarga_auth=200 (bytes_ok=True), sin_token=401, no_participante=403
+Adjunto paquete_f6.zip (application/zip, 22 B): subida=201, descarga_auth=200 (bytes_ok=True), sin_token=401, no_participante=403
+Validaciones negativas backend: >5MB status=400, MIME no permitido (.exe) status=400

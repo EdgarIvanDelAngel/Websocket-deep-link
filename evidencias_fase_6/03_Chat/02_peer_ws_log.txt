@@ -1,0 +1,7 @@
+Conversación 1:1 creada/obtenida: a15f9b2b-410b-4bdc-a5f0-fd22c661878f
+WS recv pre-msg: type=presence.update
+WS recv pre-msg: type=connection.pong
+WS recv: type=message.ack
+WS recv: type=message.new
+WS recv: type=message.ack
+Idempotencia verificada (mensajes con id_cliente peer-msg-001 = 1)

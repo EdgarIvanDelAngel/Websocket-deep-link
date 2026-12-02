@@ -1,0 +1,6 @@
+# Copia este archivo como `android/key.properties` (ignorado por Git) para firmar builds Release.
+# No subas contraseñas ni archivos .jks/.keystore al repositorio.
+storePassword=REEMPLAZAR_CON_PASSWORD_DEL_KEYSTORE
+keyPassword=REEMPLAZAR_CON_PASSWORD_DE_LA_LLAVE
+keyAlias=REEMPLAZAR_CON_ALIAS_DE_LA_LLAVE
+storeFile=REEMPLAZAR_CON_RUTA_AL_KEYSTORE.jks

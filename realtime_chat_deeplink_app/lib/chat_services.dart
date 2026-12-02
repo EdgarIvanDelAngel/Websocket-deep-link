@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/io.dart';
@@ -53,9 +55,94 @@ String deriveWebSocketUrl(String apiBaseUrl) {
       .toString();
 }
 
+String? validateRuntimeEndpoints({
+  required String apiBaseUrl,
+  required String deepLinkBaseUrl,
+  required bool isRelease,
+}) {
+  final parsedApi = Uri.tryParse(apiBaseUrl.trim());
+  if (parsedApi == null ||
+      parsedApi.host.isEmpty ||
+      (parsedApi.scheme != 'http' && parsedApi.scheme != 'https')) {
+    return 'Configuracion invalida: define CHAT_API_URL con esquema http:// o https:// y host valido.';
+  }
+
+  final parsedDeep = Uri.tryParse(deepLinkBaseUrl.trim());
+  if (parsedDeep == null ||
+      parsedDeep.host.isEmpty ||
+      (parsedDeep.scheme != 'http' && parsedDeep.scheme != 'https')) {
+    return 'Configuracion invalida: define DEEP_LINK_BASE_URL con esquema http:// o https:// y host valido.';
+  }
+
+  if (isRelease) {
+    final apiHost = parsedApi.host.toLowerCase();
+    const localOnlyHosts = {'10.0.2.2', '127.0.0.1', 'localhost'};
+    if (parsedApi.scheme != 'https' || localOnlyHosts.contains(apiHost)) {
+      return 'Configuracion Release incompleta: define --dart-define=CHAT_API_URL=https://<tu-backend> (HTTPS obligatorio y distinto de localhost/10.0.2.2).';
+    }
+    if (parsedDeep.scheme != 'https' ||
+        parsedDeep.host.toLowerCase() == 'chat.ejemplo.local') {
+      return 'Configuracion Release incompleta: define --dart-define=DEEP_LINK_BASE_URL=https://<tu-dominio> con un dominio HTTPS real.';
+    }
+  }
+  return null;
+}
+
+abstract interface class SecureTokenStorage {
+  Future<String?> readToken();
+  Future<void> writeToken(String token);
+  Future<void> deleteToken();
+}
+
+class FlutterSecureTokenStorage implements SecureTokenStorage {
+  const FlutterSecureTokenStorage([
+    FlutterSecureStorage storage = const FlutterSecureStorage(),
+  ]) : _storage = storage;
+
+  static const _tokenKey = 'chat.secure_access_token';
+  final FlutterSecureStorage _storage;
+
+  @override
+  Future<String?> readToken() => _storage.read(key: _tokenKey);
+
+  @override
+  Future<void> writeToken(String token) =>
+      _storage.write(key: _tokenKey, value: token);
+
+  @override
+  Future<void> deleteToken() => _storage.delete(key: _tokenKey);
+}
+
+class InMemorySecureTokenStorage implements SecureTokenStorage {
+  InMemorySecureTokenStorage([this._token]);
+
+  String? _token;
+
+  @override
+  Future<String?> readToken() async => _token;
+
+  @override
+  Future<void> writeToken(String token) async {
+    _token = token;
+  }
+
+  @override
+  Future<void> deleteToken() async {
+    _token = null;
+  }
+}
+
 class SessionAndOutboxStore {
-  SessionAndOutboxStore(this._prefs);
+  SessionAndOutboxStore(
+    this._prefs, {
+    SecureTokenStorage? secureStorage,
+    String? initialToken,
+  }) : _secureStorage = secureStorage ?? const FlutterSecureTokenStorage(),
+       _cachedToken = initialToken;
+
   final SharedPreferences _prefs;
+  final SecureTokenStorage _secureStorage;
+  String? _cachedToken;
 
   static const _keyApiUrl = 'chat.api_base_url';
   static const _keyDeepLinkBase = 'chat.deep_link_base_url';
@@ -64,9 +151,32 @@ class SessionAndOutboxStore {
   static const _keyOutbox = 'chat.pending_outbox';
   static const _keyLastSync = 'chat.last_sync_utc';
 
-  static Future<SessionAndOutboxStore> open() async {
+  static Future<SessionAndOutboxStore> open({
+    SecureTokenStorage? secureStorage,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
-    return SessionAndOutboxStore(prefs);
+    final secure = secureStorage ?? const FlutterSecureTokenStorage();
+    String? token;
+    try {
+      token = await secure.readToken();
+    } catch (_) {
+      token = null;
+    }
+    final legacyToken = prefs.getString(_keyToken);
+    if ((token == null || token.isEmpty) &&
+        legacyToken != null &&
+        legacyToken.isNotEmpty) {
+      await secure.writeToken(legacyToken);
+      token = legacyToken;
+    }
+    if (prefs.containsKey(_keyToken)) {
+      await prefs.remove(_keyToken);
+    }
+    return SessionAndOutboxStore(
+      prefs,
+      secureStorage: secure,
+      initialToken: token,
+    );
   }
 
   String get apiBaseUrl => _prefs.getString(_keyApiUrl) ?? defaultApiBaseUrl();
@@ -78,7 +188,7 @@ class SessionAndOutboxStore {
   Future<void> setDeepLinkBaseUrl(String url) =>
       _prefs.setString(_keyDeepLinkBase, url.trim());
 
-  String? get accessToken => _prefs.getString(_keyToken);
+  String? get accessToken => _cachedToken;
 
   ChatUser? get currentUser {
     final raw = _prefs.getString(_keyUser);
@@ -94,11 +204,15 @@ class SessionAndOutboxStore {
   }
 
   Future<void> saveSession(String token, ChatUser user) async {
-    await _prefs.setString(_keyToken, token);
+    _cachedToken = token;
+    await _secureStorage.writeToken(token);
+    await _prefs.remove(_keyToken);
     await _prefs.setString(_keyUser, jsonEncode(user.toJson()));
   }
 
   Future<void> clearSession() async {
+    _cachedToken = null;
+    await _secureStorage.deleteToken();
     await _prefs.remove(_keyToken);
     await _prefs.remove(_keyUser);
     await _prefs.remove(_keyOutbox);
@@ -352,24 +466,27 @@ class ChatApiClient {
     required File file,
   }) async {
     try {
-      final bytes = await file.readAsBytes();
+      if (!await file.exists()) {
+        throw const ChatApiException('El archivo seleccionado ya no existe.');
+      }
+      final sizeBytes = await file.length();
       final name = p.basename(file.path);
-      final ext = p.extension(name).toLowerCase();
-      final mime = switch (ext) {
-        '.jpg' || '.jpeg' => 'image/jpeg',
-        '.png' => 'image/png',
-        '.gif' => 'image/gif',
-        '.webp' => 'image/webp',
-        '.pdf' => 'application/pdf',
-        '.txt' => 'text/plain',
-        _ => 'application/octet-stream',
-      };
+      final validation = validateAttachmentCandidate(
+        fileName: name,
+        sizeBytes: sizeBytes,
+      );
+      if (!validation.isValid) {
+        throw ChatApiException(
+          validation.errorMessage ?? 'Archivo inválido para envío.',
+        );
+      }
+      final bytes = await file.readAsBytes();
       final res = await _dio.post<Map<String, dynamic>>(
         '$baseUrl/api/v1/attachments',
         data: {
           'conversacion_id': conversationId,
           'nombre': name,
-          'mime_type': mime,
+          'mime_type': validation.mimeType,
           'datos_base64': base64Encode(bytes),
         },
         options: _authOptions(),
@@ -385,17 +502,19 @@ class ChatApiClient {
     }
   }
 
-  String resolveAuthenticatedFileUrl(String relativeOrFullUrl) {
+  Future<Uint8List> downloadAuthenticatedBytes(String relativeOrFullUrl) async {
     final full = relativeOrFullUrl.startsWith('http')
         ? relativeOrFullUrl
         : '$baseUrl$relativeOrFullUrl';
-    if (accessToken == null || accessToken!.isEmpty) return full;
-    final uri = Uri.parse(full);
-    return uri
-        .replace(
-          queryParameters: {...uri.queryParameters, 'token': accessToken!},
-        )
-        .toString();
+    try {
+      final res = await _dio.get<List<int>>(
+        full,
+        options: _authOptions().copyWith(responseType: ResponseType.bytes),
+      );
+      return Uint8List.fromList(res.data ?? const <int>[]);
+    } on DioException catch (e) {
+      _rethrowMapped(e);
+    }
   }
 
   Future<Map<String, dynamic>> createGroupInvite({
@@ -440,6 +559,54 @@ class ChatApiClient {
       _rethrowMapped(e);
     }
   }
+
+  Future<List<Map<String, dynamic>>> listJoinRequests(
+    String conversationId,
+  ) async {
+    try {
+      final res = await _dio.get<Map<String, dynamic>>(
+        '$baseUrl/api/v1/conversations/$conversationId/join-requests',
+        options: _authOptions(),
+      );
+      final raw = (res.data?['join_requests'] as List?) ?? const [];
+      return raw
+          .whereType<Map>()
+          .map((m) => m.map((k, v) => MapEntry(k.toString(), v)))
+          .toList(growable: false);
+    } on DioException catch (e) {
+      _rethrowMapped(e);
+    }
+  }
+
+  Future<Map<String, dynamic>> approveJoinRequest({
+    required String conversationId,
+    required String userId,
+  }) async {
+    try {
+      final res = await _dio.post<Map<String, dynamic>>(
+        '$baseUrl/api/v1/conversations/$conversationId/join-requests/$userId/approve',
+        options: _authOptions(),
+      );
+      return res.data!;
+    } on DioException catch (e) {
+      _rethrowMapped(e);
+    }
+  }
+
+  Future<Map<String, dynamic>> rejectJoinRequest({
+    required String conversationId,
+    required String userId,
+  }) async {
+    try {
+      final res = await _dio.post<Map<String, dynamic>>(
+        '$baseUrl/api/v1/conversations/$conversationId/join-requests/$userId/reject',
+        options: _authOptions(),
+      );
+      return res.data!;
+    } on DioException catch (e) {
+      _rethrowMapped(e);
+    }
+  }
 }
 
 enum RealtimeSocketStatus { disconnected, connecting, connected, reconnecting }
@@ -467,17 +634,46 @@ class ChatRealtimeSocket {
   String? _token;
   bool _disposed = false;
   bool _manualDisconnect = false;
+  bool _pausedInBackground = false;
+  bool _isConnecting = false;
   int _reconnectAttempt = 0;
   int _connectEpoch = 0;
   DateTime? _lastReceivedAt;
 
-  bool get isConnected => _channel != null;
+  bool get isConnected => _channel != null && !_disposed && !_manualDisconnect;
+  bool get isConnecting => _isConnecting;
 
   Future<void> connect({required String wsUrl, required String token}) async {
+    _pausedInBackground = false;
+    if (!_manualDisconnect &&
+        _wsUrl == wsUrl &&
+        _token == token &&
+        (_channel != null || _isConnecting)) {
+      return;
+    }
     _wsUrl = wsUrl;
     _token = token;
     _manualDisconnect = false;
     await _openSocket(isReconnect: false);
+  }
+
+  void pauseForBackground() {
+    _pausedInBackground = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+  }
+
+  Future<void> resumeFromBackground() async {
+    _pausedInBackground = false;
+    if (_disposed ||
+        _manualDisconnect ||
+        _wsUrl == null ||
+        _token == null ||
+        isConnected ||
+        _isConnecting) {
+      return;
+    }
+    await _openSocket(isReconnect: true);
   }
 
   Future<void> _openSocket({required bool isReconnect}) async {
@@ -485,10 +681,12 @@ class ChatRealtimeSocket {
       return;
     }
     final epoch = ++_connectEpoch;
+    _isConnecting = true;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     await _closeCurrentChannel();
     if (epoch != _connectEpoch || _disposed || _manualDisconnect) {
+      if (epoch == _connectEpoch) _isConnecting = false;
       return;
     }
 
@@ -508,9 +706,11 @@ class ChatRealtimeSocket {
       await socket.ready;
       if (epoch != _connectEpoch || _disposed || _manualDisconnect) {
         await socket.sink.close();
+        if (epoch == _connectEpoch) _isConnecting = false;
         return;
       }
       _channel = socket;
+      _isConnecting = false;
       _reconnectAttempt = 0;
       _lastReceivedAt = DateTime.now();
       onStatusChanged(RealtimeSocketStatus.connected);
@@ -557,6 +757,7 @@ class ChatRealtimeSocket {
       });
     } catch (e) {
       if (epoch != _connectEpoch) return;
+      _isConnecting = false;
       final msg = e.toString();
       if (_isAuthHandshakeError(msg)) {
         _handleAuthRejection('Autenticación WebSocket rechazada.');
@@ -591,7 +792,7 @@ class ChatRealtimeSocket {
     unawaited(_sub?.cancel());
     _sub = null;
     unawaited(staleChannel?.sink.close());
-    if (_disposed || _manualDisconnect) {
+    if (_disposed || _manualDisconnect || _pausedInBackground) {
       onStatusChanged(RealtimeSocketStatus.disconnected, error: error);
       return;
     }

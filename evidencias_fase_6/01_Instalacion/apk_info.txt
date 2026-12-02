@@ -1,0 +1,7 @@
+﻿APK=C:\Users\Rafa\Documents\Desarrollo Movil\Websocket + deep link\realtime_chat_deeplink_app\build\app\outputs\flutter-apk\app-debug.apk
+SIZE_BYTES=207408201
+LAST_WRITE=12/01/2026 20:00:34
+Signer #1 certificate DN: C=US, O=Android, CN=Android Debug
+Signer #1 certificate SHA-256 digest: 47e8ebfb45e58ca331f0bf235bb5bab51fb2948d878d4640dbed1d63b160dd54
+Signer #1 certificate SHA-1 digest: ee67f5144179e0a828e487d8ecad9cdd77289598
+Signer #1 certificate MD5 digest: f1d78ea3c4bdf65dbd84c3a18b1bf972

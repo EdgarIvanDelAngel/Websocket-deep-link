@@ -349,6 +349,14 @@ class PendingAppLink extends Equatable {
       : '/invite/${Uri.encodeComponent(id)}';
 
   static PendingAppLink? parse(Uri uri) {
+    final scheme = uri.scheme.toLowerCase();
+    final isAllowedScheme =
+        scheme.isEmpty ||
+        ((scheme == 'https' || scheme == 'http') && uri.host.isNotEmpty) ||
+        (scheme == 'realtimechat' && uri.host.toLowerCase() == 'app');
+    if (!isAllowedScheme) {
+      return null;
+    }
     final parts = uri.pathSegments.where((s) => s.isNotEmpty).toList();
     if (parts.length == 2 && parts[0] == 'chat' && parts[1].isNotEmpty) {
       return PendingAppLink('chat', parts[1]);
@@ -446,4 +454,87 @@ List<ChatMessage> mergeMessages(
   final result = byId.values.toList()
     ..sort((a, b) => a.createdAtUtc.compareTo(b.createdAtUtc));
   return List.unmodifiable(result);
+}
+
+const int kMaxAttachmentBytes = 5 * 1024 * 1024; // 5 MB
+
+const Set<String> kAllowedAttachmentExtensions = {
+  'jpg',
+  'jpeg',
+  'png',
+  'gif',
+  'webp',
+  'pdf',
+  'txt',
+  'zip',
+};
+
+String mimeTypeForExtension(String extWithOrWithoutDot) {
+  final ext = extWithOrWithoutDot.toLowerCase().replaceFirst('.', '');
+  return switch (ext) {
+    'jpg' || 'jpeg' => 'image/jpeg',
+    'png' => 'image/png',
+    'gif' => 'image/gif',
+    'webp' => 'image/webp',
+    'pdf' => 'application/pdf',
+    'txt' => 'text/plain',
+    'zip' => 'application/zip',
+    _ => 'application/octet-stream',
+  };
+}
+
+String formatReadableFileSize(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  final kb = bytes / 1024;
+  if (kb < 1024) return '${kb.toStringAsFixed(1)} KB';
+  return '${(kb / 1024).toStringAsFixed(2)} MB';
+}
+
+class AttachmentValidationResult {
+  const AttachmentValidationResult._({
+    required this.isValid,
+    this.mimeType,
+    this.sizeBytes,
+    this.errorMessage,
+  });
+
+  const AttachmentValidationResult.valid({
+    required String mimeType,
+    required int sizeBytes,
+  }) : this._(isValid: true, mimeType: mimeType, sizeBytes: sizeBytes);
+
+  const AttachmentValidationResult.invalid(String message)
+    : this._(isValid: false, errorMessage: message);
+
+  final bool isValid;
+  final String? mimeType;
+  final int? sizeBytes;
+  final String? errorMessage;
+}
+
+AttachmentValidationResult validateAttachmentCandidate({
+  required String fileName,
+  required int sizeBytes,
+}) {
+  final dotIdx = fileName.lastIndexOf('.');
+  final ext = dotIdx >= 0 ? fileName.substring(dotIdx + 1).toLowerCase() : '';
+  if (ext.isEmpty || !kAllowedAttachmentExtensions.contains(ext)) {
+    return const AttachmentValidationResult.invalid(
+      'Tipo de archivo no permitido. Usa JPG, PNG, GIF, WEBP, PDF, TXT o ZIP.',
+    );
+  }
+  if (sizeBytes <= 0) {
+    return const AttachmentValidationResult.invalid(
+      'El archivo seleccionado está vacío.',
+    );
+  }
+  if (sizeBytes > kMaxAttachmentBytes) {
+    return AttachmentValidationResult.invalid(
+      'El archivo excede el límite permitido de ${formatReadableFileSize(kMaxAttachmentBytes)}.',
+    );
+  }
+  return AttachmentValidationResult.valid(
+    mimeType: mimeTypeForExtension(ext),
+    sizeBytes: sizeBytes,
+  );
 }
